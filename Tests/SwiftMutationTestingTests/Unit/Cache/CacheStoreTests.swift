@@ -758,7 +758,7 @@ struct CacheStoreTests {
         #expect(await store.activated(for: key) == nil)
     }
 
-    @Test("Given coverage maps that kept a top-level test's location, when checked, then the version is 6")
+    @Test("Given coverage maps that record which files they instrumented, when checked, then the version is 6")
     func formatVersionIsSix() {
         #expect(CacheStore.formatVersion == 6)
     }
