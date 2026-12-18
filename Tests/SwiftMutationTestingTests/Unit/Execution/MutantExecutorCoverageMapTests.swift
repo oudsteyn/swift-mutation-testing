@@ -110,6 +110,7 @@ struct MutantExecutorCoverageMapTests {
 
         #expect(await third.baselines == [false])
         #expect(results.map(\.status) == [.killed(by: "S/b()")])
+    }
 
     @Test("Given a test target whose module name differs from its bundle, when executed, then its reaching tests run")
     func reachingTestsOfARenamedModuleRun() async throws {
