@@ -12,7 +12,14 @@ enum ToolRequests {
     static func swiftTest(
         in sandbox: Sandbox, filter: String?, environment: [String: String], timeout: Double
     ) -> ProcessRequest {
-        let filterArguments = filter.map { ["--filter", $0] } ?? []
+        swiftTest(in: sandbox, filters: filter.map { [$0] } ?? [], environment: environment, timeout: timeout)
+    }
+
+    /// `swift test` over the tests any of `filters` matches; no filter runs them all.
+    static func swiftTest(
+        in sandbox: Sandbox, filters: [String], environment: [String: String], timeout: Double
+    ) -> ProcessRequest {
+        let filterArguments = filters.flatMap { ["--filter", $0] }
         return request(
             "/usr/bin/swift", ["test", "--skip-build"] + filterArguments, in: sandbox, environment: environment,
             timeout: timeout
