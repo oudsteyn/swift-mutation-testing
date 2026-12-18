@@ -238,12 +238,18 @@ struct IncompatibleMutantExecutor: Sendable {
             )
         }
 
+        let reach = await reach(of: mutant, configuration: configuration)
+        if reach == .unreached {
+            return await ResultRecorder(deps: deps, keepLogsPath: configuration.reporting.keepLogsPath)
+                .record(mutant, status: .noCoverage)
+        }
+
         var verdict = try await testSPM(
-            mutant: mutant, configuration: configuration, sandbox: sandbox, measured: measured
+            mutant: mutant, configuration: configuration, sandbox: sandbox, measured: measured, reach: reach
         )
         if verdict.isUnactivatedKill {
             verdict = try await testSPM(
-                mutant: mutant, configuration: configuration, sandbox: sandbox, measured: measured
+                mutant: mutant, configuration: configuration, sandbox: sandbox, measured: measured, reach: reach
             )
         }
         return await record(verdict, mutant: mutant, configuration: configuration)
@@ -284,14 +290,40 @@ struct IncompatibleMutantExecutor: Sendable {
         }
     }
 
+    /// What the coverage map says reaches the mutant's function; `.unknown` when there is no map, or when a
+    /// reproduction runs the whole suite regardless.
+    private func reach(of mutant: MutantDescriptor, configuration: RunnerConfiguration) async -> TestCoverage.Reach {
+        guard !configuration.build.reproducing, let coverage = await deps.cacheStore.coverage else { return .unknown }
+        return coverage.reach(of: mutant)
+    }
+
+    /// A swift test filter matching exactly this test.
+    private static func filter(for test: TestReference) -> String {
+        switch test.library {
+        case .swiftTesting: TestBundleInvocation.swiftTestingFilter(for: test.id)
+        case .xctest: "^" + NSRegularExpression.escapedPattern(for: test.id) + "$"
+        }
+    }
+
     private func testSPM(
         mutant: MutantDescriptor,
         configuration: RunnerConfiguration,
         sandbox: Sandbox,
-        measured: Bool
+        measured: Bool,
+        reach: TestCoverage.Reach
     ) async throws -> Verdict {
         let marker = measured ? ActivationMarker(for: mutant.id, in: sandbox) : nil
         let start = Date()
+
+        if case .tests(let tests) = reach {
+            let reaching = try await swiftTest(
+                filters: tests.map(Self.filter(for:)), marker: marker, configuration: configuration, sandbox: sandbox
+            )
+            return Verdict(
+                raw: SPMResultParser().parse(exitCode: reaching.exitCode, output: reaching.output).asExecutionStatus,
+                output: reaching.output, duration: Date().timeIntervalSince(start), marker: marker
+            )
+        }
 
         if !configuration.build.reproducing,
             let suite = TargetedSuites.suite(for: mutant.filePath, among: deps.targetedSuites)
@@ -324,9 +356,20 @@ struct IncompatibleMutantExecutor: Sendable {
         configuration: RunnerConfiguration,
         sandbox: Sandbox
     ) async throws -> (exitCode: Int32, output: String) {
+        try await swiftTest(
+            filters: filter.map { [$0] } ?? [], marker: marker, configuration: configuration, sandbox: sandbox
+        )
+    }
+
+    private func swiftTest(
+        filters: [String],
+        marker: ActivationMarker?,
+        configuration: RunnerConfiguration,
+        sandbox: Sandbox
+    ) async throws -> (exitCode: Int32, output: String) {
         let request = ToolRequests.swiftTest(
             in: sandbox,
-            filter: filter,
+            filters: filters,
             environment: marker.map { [ActivationMarker.environmentVariable: $0.path] } ?? [:],
             timeout: configuration.build.timeout
         )
