@@ -9,14 +9,14 @@ struct VersionTests {
         #expect(Version.name == "swift-mutation-testing")
     }
 
-    @Test("Given our build, then the number is 1.7.1-baller.1")
+    @Test("Given our build, then the number is 1.7.1-baller.2")
     func numberIsDevPlaceholder() {
-        #expect(Version.number == "1.7.1-baller.1")
+        #expect(Version.number == "1.7.1-baller.2")
     }
 
     @Test("Given current, then starts with name and number")
     func currentStartsWithNameAndNumber() {
-        #expect(Version.current.hasPrefix("swift-mutation-testing 1.7.1-baller.1 ["))
+        #expect(Version.current.hasPrefix("swift-mutation-testing 1.7.1-baller.2 ["))
     }
 
     @Test("Given current, then ends with closing bracket")
