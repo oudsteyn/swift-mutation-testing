@@ -3,7 +3,7 @@ import Foundation
 enum Version {
 
     static let name = "swift-mutation-testing"
-    static let number = "1.7.1-baller.2"
+    static let number = "1.7.1-baller.3"
 
     static var current: String {
         "\(name) \(number) [\(platform)]"
