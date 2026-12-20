@@ -136,3 +136,74 @@ struct MutantExecutorActivationTests {
         )
     }
 }
+
+extension MutantExecutorActivationTests {
+    @Test(
+        "Given a measured multi-request run, when an activated failure stops the first child, then the killer settles it"
+    )
+    func deadlineActivatedKill() async throws {
+        let launcher = DeadlineLauncher { request, _ in
+            request.activeID == "m0" ? .init(code: 1, output: DeadlineFixture.failure) : .init()
+        }
+        var fixture = try await DeadlineFixture(launcher: launcher)
+        defer { fixture.cleanUp() }
+        fixture.useBothLibraries()
+        let results = try await fixture.execute()
+        #expect(results.map(\.status) == [.killed(by: "a()"), .survived])
+        let launches = await launcher.requests.filter { $0.activeID == "m0" }
+        #expect(launches.map(\.timeout) == [26])
+        #expect(launches.first?.stopRule == .firstTestFailure)
+    }
+
+    @Test("Given unactivated kills and crashes, when stragglers finish, then serial reruns get the full limit")
+    func deadlineUnactivatedReruns() async throws {
+        let launcher = DeadlineLauncher { request, index in
+            if request.activeID == "m2", index == 1 { return .init(code: -1) }
+            let output = request.activeID == "m1" ? "Fatal error" : DeadlineFixture.failure
+            return .init(code: 1, output: output, activates: false)
+        }
+        let fixture = try await DeadlineFixture(count: 3, workers: 3, launcher: launcher)
+        defer { fixture.cleanUp() }
+        let results = try await fixture.execute()
+        let requests = await launcher.requests
+        #expect(requests.map(\.timeout) == [11, 11, 11, 90, 90, 90])
+        #expect(requests.dropFirst(3).first?.activeID == "m2")
+        #expect(Set(requests.suffix(2).map(\.activeID)) == ["m0", "m1"])
+        #expect(await launcher.peak == 1)
+        #expect(results.map(\.status) == [.killed(by: "a()"), .killedByCrash, .killed(by: "a()")])
+        #expect(results.allSatisfy { $0.activated == false })
+    }
+
+    @Test(
+        "Given cached and unreached siblings, when the only measured mutant times out, then it settles once at the full limit"
+    )
+    func deadlineLoneMeasuredMutant() async throws {
+        let launcher = DeadlineLauncher { _, _ in .init(code: -1) }
+        var fixture = try await DeadlineFixture(count: 3, launcher: launcher)
+        defer { fixture.cleanUp() }
+        let key = try #require(TestCoverage.key(for: fixture.mutants[2]))
+        fixture.context.coverage?.sites[key] = nil
+        await fixture.stage.deps.cacheStore.store(status: .survived, for: MutantCacheKey.make(for: fixture.mutants[1]))
+        let results = try await fixture.execute()
+        #expect(results.map(\.status) == [.timeout, .survived, .noCoverage])
+        #expect(results.first?.activated == true)
+        #expect(results[1].fromCache)
+        #expect(await launcher.requests.map(\.activeID) == ["m0"])
+        #expect(await launcher.requests.map(\.timeout) == [90])
+    }
+
+    @Test("Given an activated timeout under load, when confirmation passes without activation, then it has no coverage")
+    func deadlineConfirmationUsesFreshActivation() async throws {
+        let launcher = DeadlineLauncher { request, index in
+            guard request.activeID == "m0" else { return .init() }
+            return index == 1 ? .init(code: -1) : .init(activates: false)
+        }
+        let fixture = try await DeadlineFixture(launcher: launcher)
+        defer { fixture.cleanUp() }
+        let results = try await fixture.execute()
+        #expect(results.map(\.status) == [.noCoverage, .survived])
+        #expect(results.first?.activated == false)
+        let launches = await launcher.requests.filter { $0.activeID == "m0" }
+        #expect(launches.map(\.timeout) == [11, 90])
+    }
+}

@@ -8,6 +8,7 @@ struct MutantExecutor: Sendable {
         var testFilesHasher = TestFilesHasher()
         var reporter: (any ProgressReporter)?
         var timings = PhaseTimings()
+        var now: @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }
     }
 
     init(
@@ -243,7 +244,7 @@ struct MutantExecutor: Sendable {
             launcher: launcher, cacheStore: cacheStore, reporter: reporter,
             counter: counter, killerTestFileResolver: resolver,
             targetedSuites: TargetedSuites.declared(in: testFiles.paths, read: { testFiles.contents[$0] }),
-            timings: environment.timings
+            timings: environment.timings, now: environment.now
         )
     }
 
@@ -329,7 +330,9 @@ struct MutantExecutor: Sendable {
                 bundles: probed.bundles,
                 testFilter: probed.filter,
                 targetedSuites: deps.targetedSuites,
-                coverage: await deps.cacheStore.coverage
+                coverage: await deps.cacheStore.coverage,
+                // An empty collection leaves any older, partial map in place.
+                baselineDurations: probed.coverage?.isEmpty == false ? probed.baselineDurations : [:]
             )
             if case .xcode = configuration.build.projectType {
                 let collecting =
