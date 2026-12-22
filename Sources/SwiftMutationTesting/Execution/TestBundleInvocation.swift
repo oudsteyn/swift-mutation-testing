@@ -4,6 +4,10 @@ struct TestBundleInvocation: Sendable {
 
     static let noTestsExitCode: Int32 = 69
 
+    // Stay below Foundation's 4,096 argument limit and leave half of macOS ARG_MAX for the environment.
+    static let maximumArguments = 2_048
+    static let maximumArgumentBytes = 512 * 1_024
+
     static func reportsNoTests(exitCode: Int32, output: String) -> Bool {
         exitCode == noTestsExitCode || output.contains("Executed 0 tests")
     }
@@ -54,28 +58,19 @@ struct TestBundleInvocation: Sendable {
         let environment = Self.environment(mutantID: mutantID, activationFile: options.activationFile)
         let order: [TestingFramework] = framework == .xctest ? [.xctest, .swiftTesting] : [.swiftTesting, .xctest]
 
-        return order.filter { options.libraries.contains($0) }.compactMap { library in
-            let tests = options.reaching?.filter { $0.library == library }
-            let candidate: ProcessRequest?
+        return order.filter { options.libraries.contains($0) }.flatMap { library -> [Selection] in
             switch library {
             case .xctest:
-                candidate = xctestRequest(
-                    filter: filter, tests: tests?.map(\.id), environment: environment,
+                return xctestSelections(
+                    filter: filter, options: options, environment: environment,
                     workingDirectory: workingDirectory, timeout: timeout
                 )
             case .swiftTesting:
-                candidate = swiftTestingRequest(
-                    filter: filter, tests: tests?.map(\.id), environment: environment,
-                    workingDirectory: workingDirectory, timeout: timeout,
-                    collectingCoverage: options.coverageDirectory != nil
+                return swiftTestingSelections(
+                    filter: filter, options: options, environment: environment,
+                    workingDirectory: workingDirectory, timeout: timeout
                 )
             }
-            guard var request = candidate else { return nil }
-            if let coverageDirectory = options.coverageDirectory {
-                request = Self.collecting(request, in: coverageDirectory)
-            }
-            if options.stoppingAtFirstFailure { request = request.stopping(at: .firstTestFailure) }
-            return Selection(request: request, bundleURL: bundleURL, tests: tests ?? [])
         }
     }
 
@@ -116,66 +111,109 @@ struct TestBundleInvocation: Sendable {
             .appendingPathComponent(bundleURL.deletingPathExtension().lastPathComponent)
     }
 
-    private func xctestRequest(
+    private func selection(_ request: ProcessRequest, tests: [TestReference], options: Options) -> Selection {
+        var request = request
+        if let coverageDirectory = options.coverageDirectory {
+            request = Self.collecting(request, in: coverageDirectory)
+        }
+        if options.stoppingAtFirstFailure { request = request.stopping(at: .firstTestFailure) }
+        return Selection(request: request, bundleURL: bundleURL, tests: tests)
+    }
+
+    private struct FilterBatch {
+        var filters: [String] = []
+        var tests: [TestReference] = []
+    }
+
+    private static func filterBatches(
+        for library: TestingFramework, reaching: [TestReference]?, filter: String?, fixedArguments: [String]
+    ) -> [FilterBatch] {
+        guard let reaching else { return [FilterBatch(filters: filter.map { [$0] } ?? [])] }
+        let tests = reaching.filter { $0.library == library }
+
+        let swiftTesting = library == .swiftTesting
+        let limit = swiftTesting ? (maximumArguments - fixedArguments.count) / 2 : Int.max
+        let available = maximumArgumentBytes - fixedArguments.reduce(0) { $0 + $1.utf8.count + 1 }
+        var batches: [FilterBatch] = []
+        var batch = FilterBatch()
+        var bytes = 0
+
+        for test in tests {
+            let value = swiftTesting ? swiftTestingFilter(for: test.id) : test.id
+            // Each XCTest ID accounts for a comma or the final NUL. Swift Testing repeats the flag.
+            let size = value.utf8.count + 1 + (swiftTesting ? "--filter".utf8.count + 1 : 0)
+            // A single unsplittable ID requires one unfiltered run of this library.
+            guard size <= available else { return [FilterBatch(tests: tests)] }
+            if batch.filters.count == limit || bytes + size > available {
+                batches.append(batch)
+                batch = FilterBatch()
+                bytes = 0
+            }
+            batch.filters.append(value)
+            batch.tests.append(test)
+            bytes += size
+        }
+        if !batch.tests.isEmpty { batches.append(batch) }
+        return batches
+    }
+
+    private func xctestSelections(
         filter: String?,
-        tests: [String]?,
+        options: Options,
         environment: [String: String],
         workingDirectory: URL,
         timeout: Double
-    ) -> ProcessRequest? {
-        var arguments: [String] = []
-        if let tests {
-            guard !tests.isEmpty else { return nil }
-            arguments += ["-XCTest", tests.joined(separator: ",")]
-        } else if let filter {
-            arguments += ["-XCTest", filter]
-        }
-        arguments.append(bundleURL.path)
-
-        return ProcessRequest(
-            executableURL: URL(fileURLWithPath: "/usr/bin/xcrun"),
-            arguments: ["xctest"] + arguments,
-            environment: nil,
-            additionalEnvironment: environment,
-            workingDirectoryURL: workingDirectory,
-            timeout: timeout
+    ) -> [Selection] {
+        let batches = Self.filterBatches(
+            for: .xctest, reaching: options.reaching, filter: filter,
+            fixedArguments: ["xctest", "-XCTest", bundleURL.path]
         )
+        return batches.map { batch in
+            let filters = batch.filters.isEmpty ? [] : ["-XCTest", batch.filters.joined(separator: ",")]
+            let request = ProcessRequest(
+                executableURL: URL(fileURLWithPath: "/usr/bin/xcrun"),
+                arguments: ["xctest"] + filters + [bundleURL.path],
+                environment: nil,
+                additionalEnvironment: environment,
+                workingDirectoryURL: workingDirectory,
+                timeout: timeout
+            )
+            return selection(request, tests: batch.tests, options: options)
+        }
     }
 
-    private func swiftTestingRequest(
+    private func swiftTestingSelections(
         filter: String?,
-        tests: [String]?,
+        options: Options,
         environment: [String: String],
         workingDirectory: URL,
-        timeout: Double,
-        collectingCoverage: Bool = false
-    ) -> ProcessRequest? {
-        var arguments = [
+        timeout: Double
+    ) -> [Selection] {
+        let arguments = [
             "--test-bundle-path", executableURL.path,
             executableURL.path,
             "--testing-library", "swift-testing",
         ]
-        if let tests {
-            guard !tests.isEmpty else { return nil }
-            arguments += tests.flatMap { ["--filter", Self.swiftTestingFilter(for: $0)] }
-        } else if let filter {
-            arguments += ["--filter", filter]
-        }
-        if collectingCoverage { arguments += Self.coverageEventStreamArguments }
-
-        return ProcessRequest(
-            executableURL: URL(fileURLWithPath: DeveloperToolchain.testingHelperPath),
-            arguments: arguments,
-            environment: nil,
-            additionalEnvironment: Uniquing.keepingFirst(
-                environment.map { ($0.key, $0.value) } + [
-                    ("DYLD_FRAMEWORK_PATH", DeveloperToolchain.frameworksPath),
-                    ("DYLD_LIBRARY_PATH", DeveloperToolchain.librariesPath),
-                ]
-            ),
-            workingDirectoryURL: workingDirectory,
-            timeout: timeout
+        let coverage = options.coverageDirectory == nil ? [] : Self.coverageEventStreamArguments
+        let batches = Self.filterBatches(
+            for: .swiftTesting, reaching: options.reaching, filter: filter, fixedArguments: arguments + coverage
         )
+        return batches.map { batch in
+            let request = ProcessRequest(
+                executableURL: URL(fileURLWithPath: DeveloperToolchain.testingHelperPath),
+                arguments: arguments + batch.filters.flatMap { ["--filter", $0] } + coverage,
+                environment: nil,
+                additionalEnvironment: Uniquing.keepingFirst(
+                    environment.map { ($0.key, $0.value) } + [
+                        ("DYLD_FRAMEWORK_PATH", DeveloperToolchain.frameworksPath),
+                        ("DYLD_LIBRARY_PATH", DeveloperToolchain.librariesPath),
+                    ]
+                ),
+                workingDirectoryURL: workingDirectory,
+                timeout: timeout
+            )
+            return selection(request, tests: batch.tests, options: options)
+        }
     }
 }
 
